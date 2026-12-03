@@ -364,10 +364,17 @@ turns the same signals into an email, all through one SNS topic to `alert_email`
 always on, and already `admin_cidr`. It checks every node **by address**, never
 through the hostname, because Route 53 withholds an unhealthy node from DNS and a
 hostname-based check would quietly stop looking at it. Per node: DoT and DoH with
-`dig`, DoQ with `kdig`, DoH3 with `dnslookup` pinned to the node's IP, DNSSEC in both
+`dig`, DoQ and DoH3 with `dnslookup` pinned to the node's IP, DNSSEC in both
 directions, a blocked ad domain, and the certificate on both TLS listeners. Every
 TLS check verifies the certificate against the hostname; each tool was checked
 against a wrong hostname to prove verification was really on.
+
+DoQ used to go through `kdig`. Its DoQ client abandons a handshake that loses a
+packet within about a second, and `+retry` does not re-attempt it, so on
+2026-12-03 ordinary transit loss on the monitor's path (2–16%) made the DoQ check
+flap on both nodes while the nodes were healthy and every other transport passed.
+`dnslookup` retransmits, as real DoQ clients do. `scripts/test-resolver.sh` still
+uses `kdig` for DoQ: it runs from your own connection, where that matters less.
 
 It emails **on change**, not every run: once when a check starts failing, once when it
 recovers, and a reminder every 24 hours while something stays broken. State lives in
@@ -396,7 +403,7 @@ make monitor-deploy    # rendered config + monitor/ to ~/galena-probe on the hos
 ssh -t <monitor_host> 'sudo bash galena-probe/install.sh'
 ```
 
-`install.sh` installs `knot-dnsutils` and `python3-boto3`, a pinned `dnslookup`
+`install.sh` installs `bind9-dnsutils` and `python3-boto3`, a pinned `dnslookup`
 release checked against its published SHA-256, a `galena-probe` system user, the key
 (then shreds the copy it was shipped as), and the timer. With a new key it sends a
 **test alert** and runs the prober once, so the whole path is proven on the spot.
