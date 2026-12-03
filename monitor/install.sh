@@ -19,11 +19,14 @@ DNSLOOKUP_SHA256=bedcf2a10777cd51d1b07a470e8573c4468497ef765d894bef445e0af61d2f0
 
 say() { printf '==> %s\n' "$*"; }
 
-say "packages: dig (bind9-dnsutils), kdig for DoQ (knot-dnsutils), boto3"
+# No knot-dnsutils: the prober used kdig for DoQ until 2026-12-03, when its DoQ
+# client proved unable to ride out packet loss (see query() in galena-probe).
+# Nothing here removes it from a host that already has it; it is simply unused.
+say "packages: dig (bind9-dnsutils), boto3"
 apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bind9-dnsutils knot-dnsutils python3-boto3 >/dev/null
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bind9-dnsutils python3-boto3 >/dev/null
 
-say "dnslookup ${DNSLOOKUP_VERSION} for DoH3 (not packaged by Debian)"
+say "dnslookup ${DNSLOOKUP_VERSION} for DoQ and DoH3 (not packaged by Debian)"
 if [[ "$(/usr/local/bin/dnslookup --version 2>/dev/null)" != *"${DNSLOOKUP_VERSION#v}"* ]]; then
   arch=$(dpkg --print-architecture)
   [[ $arch == amd64 ]] || { echo "pinned digest is for amd64; this host is ${arch}" >&2; exit 1; }

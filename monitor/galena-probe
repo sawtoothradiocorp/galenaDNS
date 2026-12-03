@@ -115,7 +115,7 @@ def run(cmd):
 
 
 def parse(out):
-    """dig, kdig and dnslookup all print a dig-style header; fields differ only
+    """dig and dnslookup both print a dig-style header; fields differ only
     in punctuation, so match tokens rather than layout."""
     status = re.search(r"status: ([A-Z]+)", out)
     answers = re.search(r"ANSWER: (\d+)", out)
@@ -142,8 +142,19 @@ def query(cfg, ip, transport, name):
                "+tries=1", "+adflag", f"@{ip}", name, "A"]
         cmd.insert(1, "+tls" if transport == "dot" else f"+https={cfg['doh_path']}")
     elif transport == "doq":
-        cmd = ["kdig", "+quic", "+tls-ca", f"+tls-hostname={d}",
-               f"+timeout={QUERY_TIMEOUT}", "+retry=0", f"@{ip}", name, "A"]
+        # dnslookup (quic-go), not kdig. kdig's DoQ client gives up 0.4-1.2s
+        # into a handshake that loses a packet, whatever +timeout says, and
+        # +retry does not re-attempt it. On 2026-12-03 the monitor's transit
+        # path to both nodes lost 2-16% of packets: kdig DoQ failed 10-27% of
+        # queries and the alerts flapped, while DoT, DoH and DoH3 over the same
+        # path, and dnslookup DoQ (60/60, slowest 2.5s), all passed. The nodes
+        # were healthy throughout. Real DoQ clients retransmit, so kdig was
+        # measuring itself, not the server.
+        #
+        # Pinned to the IP the same way as DoH3 below; the URL's hostname
+        # drives SNI and verification, and a wrong hostname fails with a TLS
+        # CRYPTO_ERROR (checked 2026-12-03).
+        cmd = ["dnslookup", name, f"quic://{d}", ip]
     elif transport == "doh3":
         # The trailing IP pins the connection to this node while the URL's
         # hostname still drives SNI and certificate verification.
