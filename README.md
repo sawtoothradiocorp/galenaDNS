@@ -457,6 +457,38 @@ Hetzner replace the server.
 
 Empty by default. Removing a key from the list and redeploying removes it from the node.
 
+### A second admin host
+
+Every node trusts exactly one key for root at creation: the one at
+`ssh_public_key_path`, which Hetzner injects and which cannot change without replacing
+the server. `admin_ssh_keys` in `terraform.tfvars` adds more, each an **unrestricted root
+login** on every node. They travel in `node.env` like the collector keys, so a key takes
+effect on `make deploy` from a host that already has access, and removing it and
+redeploying removes it. `bootstrap.sh` writes them in their own marked block, refuses to
+install the file if a line there carries `authorized_keys` options, and refuses if a key
+appears in both the admin and collector blocks — sshd uses the first matching line, and
+the admin block comes first, so that would hand a collector a shell. Terraform rejects the
+same overlap at plan time.
+
+A key here can do anything root can, including switching on query logging, so the host
+holding its private half has to be trusted as much as the nodes. Give it a key of its own,
+not one shared with anything else that runs there.
+
+Reaching port 22 still means arriving from `admin_cidr`. A host elsewhere goes through
+that address with `ProxyJump`; if the jump host is a machine you control, its
+`authorized_keys` entry for the new host can be held to
+`restrict,port-forwarding,permitopen="<node>:22",command="/bin/false"`, so the jump key
+cannot open a shell there or reach anything but the nodes.
+
+Running the make targets from that host needs the same environment as here
+(`HCLOUD_TOKEN`, `TF_HTTP_USERNAME`/`TF_HTTP_PASSWORD`, the SSO profile, and the ACME key
+for `make deploy`) — preferably its own tokens, so either host can be revoked alone. Its
+`terraform.tfvars` has one trap: **`ssh_public_key_path` must point at a copy of the
+original admin's public key**, not the new host's own. Terraform reads that file on every
+plan; a different key there replaces `hcloud_ssh_key.admin`, and since server `ssh_keys`
+forces a new server, the plan then offers to destroy every node. Copy the `.pub` file
+across and check that `make plan` reports no changes before anything else.
+
 
 ## Client setup
 
