@@ -82,6 +82,8 @@ validated locally either way, so the upstream is only ever trusted to relay.
 | `kdig` | `brew install knot` — DoT, DoH and DoQ tests |
 | `dnslookup` | `brew install ameshkov/tap/dnslookup` — DoH3 tests |
 | `shellcheck` (optional) | `brew install shellcheck` — used by `make check` |
+| OpenSSL ≥ 3.5 (optional) | `brew install openssl@3` — the post-quantum checks in `make test`; macOS's own `openssl` is LibreSSL and cannot. Found on `PATH` or in Homebrew's keg; `OPENSSL=` overrides |
+| OpenSSH ≥ 8.5 | Every Mac and current Linux has it. The nodes accept only post-quantum SSH key exchange, and `make deploy` refuses to run from a client without one — see "Design choices" |
 
 Credentials come from the environment, never from files in this repository:
 
@@ -357,7 +359,7 @@ turns the same signals into an email, all through one SNS topic to `alert_email`
 | Alert | Fires when | Source |
 |---|---|---|
 | `<node>-v4-dot`, `<node>-v6-dot` | a node's address stops accepting DoT and Route 53 withdraws it | CloudWatch alarm on each health check, `terraform/monitoring.tf` |
-| prober findings | a transport fails, DNSSEC stops validating, blocking stops, or a certificate is invalid or has under 21 days left (under 7 is a FAIL) | `monitor/galena-probe` on `monitor_host` |
+| prober findings | a transport fails, DNSSEC stops validating, blocking stops, a certificate is invalid or has under 21 days left (under 7 is a FAIL), or DoT or DoH stops negotiating post-quantum key exchange (WARN) | `monitor/galena-probe` on `monitor_host` |
 | `probe-heartbeat` | no passing probe run for 20 minutes | CloudWatch alarm on the prober's heartbeat metric |
 
 **The prober** runs every 5 minutes on `monitor_host` — a separate machine — which is off-node,
@@ -365,7 +367,11 @@ always on, and already `admin_cidr`. It checks every node **by address**, never
 through the hostname, because Route 53 withholds an unhealthy node from DNS and a
 hostname-based check would quietly stop looking at it. Per node: DoT and DoH with
 `dig`, DoQ and DoH3 with `dnslookup` pinned to the node's IP, DNSSEC in both
-directions, a blocked ad domain, and the certificate on both TLS listeners. Every
+directions, a blocked ad domain, the certificate on both TLS listeners, and
+`pqkex`: whether each listener completes a handshake offering only the
+X25519MLKEM768 post-quantum hybrid. DoT and DoH must (WARN if not — clients still
+work, so it never withholds the heartbeat); DoQ and DoH3 are reported in the
+detail line but not required, since they cannot yet (see "Design choices"). Every
 TLS check verifies the certificate against the hostname; each tool was checked
 against a wrong hostname to prove verification was really on.
 
@@ -403,7 +409,9 @@ make monitor-deploy    # rendered config + monitor/ to ~/galena-probe on the hos
 ssh -t <monitor_host> 'sudo bash galena-probe/install.sh'
 ```
 
-`install.sh` installs `bind9-dnsutils` and `python3-boto3`, a pinned `dnslookup`
+`install.sh` installs `bind9-dnsutils`, `python3-boto3` and `openssl` — which must be
+3.5 or newer for `pqkex` to run, as in Debian 13; on anything older
+that check WARNs on every node rather than passing untested — a pinned `dnslookup`
 release checked against its published SHA-256, a `galena-probe` system user, the key
 (then shreds the copy it was shipped as), and the timer. With a new key it sends a
 **test alert** and runs the prober once, so the whole path is proven on the spot.
@@ -456,6 +464,10 @@ server's own `ssh_keys` is deliberately not used for this: changing that attribu
 Hetzner replace the server.
 
 Empty by default. Removing a key from the list and redeploying removes it from the node.
+
+The collector connects over SSH, so it needs a post-quantum key exchange like every
+other client of the nodes: OpenSSH 8.5 or newer. An older one is refused with
+`no matching key exchange method found`.
 
 
 ## Client setup
@@ -814,6 +826,12 @@ the deployed feeds**, the allowlist, the tunnelling limits (a name of exactly 22
 bytes answered, 221 refused; NULL and 65399 refused, TXT answered), and that port
 53 is closed. With `--include-ratelimit` it also brackets the per-address burst.
 
+It also checks that every transport's key exchange is post-quantum, with an
+`openssl s_client` handshake that offers only X25519MLKEM768 and so completes only
+if the listener agrees to it. DoT and DoH FAIL without it. DoQ and DoH3 report
+**KNOWN** rather than FAIL: they are classical today for a reason outside this
+repository ("Design choices"), and the day an upgrade fixes that they report PASS.
+
 Malware fixtures are sampled rather than pinned because individual malware domains
 get delisted within weeks, so a hardcoded one becomes a scheduled false failure.
 The ad fixture stays pinned as a stable canary.
@@ -898,6 +916,37 @@ upstream advises against mixing the two forms.
 
 **Debian 13.** unbound 1.26.1 (via trixie updates) against Debian 12's 1.17.1, plus certbot 4.0.0 with
 an apt-installable Route 53 plugin (`python3-certbot-dns-route53` 4.0.0-1).
+
+**Post-quantum key exchange wherever the software allows it.** The quantum threat
+to a resolver that keeps nothing is someone who records encrypted traffic now and
+decrypts it once a large enough quantum computer exists: recorded DNS-over-TLS is a
+record of query names. Only the key exchange defends against that, and it has to be
+in place before the recording, so it matters today. Signatures — the certificate,
+DNSSEC, SSH host keys — can only be attacked live, and have no deployable
+post-quantum replacement yet.
+
+- **DoT and DoH** negotiate X25519MLKEM768, the ML-KEM/X25519 hybrid, by default:
+  dnsdist uses Debian 13's OpenSSL 3.5, which prefers it. Nothing in
+  `dnsdist.conf` asks for it, which is why `bootstrap.sh`, `make test` and the
+  prober all check it with a handshake that offers only that group.
+- **DoQ and DoH3 do not.** dnsdist terminates QUIC with Cloudflare's quiche and the
+  TLS library statically linked into it, which does not negotiate ML-KEM, and
+  dnsdist has no setting that reaches it. Measured on 2026-12-07 from outside with
+  OpenSSL 4.0: a hybrid-only handshake fails on both nodes and X25519 succeeds,
+  while the same client completes a hybrid-only DoH3 handshake with a third-party
+  resolver. Until upstream changes that, DoT and DoH are the post-quantum
+  transports.
+- **TLS 1.2 clients** get classical ECDHE; the hybrid exists only in TLS 1.3.
+- **Admin SSH** carries the nodes' ACME key on every `make deploy`, so `bootstrap.sh`
+  makes sshd accept only hybrid key exchange — `mlkem768x25519-sha256`, then
+  `sntrup761x25519-sha512` — and asserts sshd's effective setting rather than
+  trusting the file. The Makefile moves those to the front on the client side,
+  because the server takes the client's first choice: OpenSSH 8.9 (Ubuntu 22.04)
+  supports sntrup761 but lists it after curve25519, so its sessions to the nodes
+  would have negotiated classical X25519 — inferred from `ssh -G` on 2026-12-07,
+  not observed on a live session. `make deploy` refuses to
+  run from a client with neither, since that machine would be locked out the moment
+  bootstrap finished.
 
 **ACME DNS-01, not HTTP-01.** With two or more nodes behind round-robin A records
 for one hostname, Let's Encrypt connects to *one* address and validation fails on
@@ -1092,6 +1141,9 @@ automatically — change a pin here and change the badge with it.
 | Renewal fails ~60 days later | The certbot systemd drop-in is missing; check `systemctl cat certbot.service` |
 | Renewal fails within hours | Temporary SSO/STS credentials were installed. `make deploy` blocks this, but check `/etc/letsencrypt/aws.credentials` for a session token |
 | `bootstrap.sh` aborts on QUIC support | apt resolved dnsdist from Debian — check `apt-cache policy dnsdist` |
+| `make deploy` refuses: no post-quantum key exchange | This machine's OpenSSH is older than 8.5. The nodes accept only hybrid key exchange, so it would be locked out after deploy. Upgrade OpenSSH, or deploy from another host |
+| `ssh` to a node fails with `no matching key exchange method found` | The client is older than OpenSSH 8.5, or its `KexAlgorithms` excludes the hybrids. Typical for a stats collector or a new admin host. `make ssh` and friends pass the right option themselves |
+| `bootstrap.sh` warns DoT or DoH does not negotiate X25519MLKEM768 | dnsdist is no longer using Debian's OpenSSL 3.5 defaults — a different TLS provider, a package built against another library, or a ciphers/groups setting. Its output shows which `libssl` dnsdist links |
 | DoT/DoH work, DoQ/DoH3 hang for some users | ICMP being dropped upstream of the node, breaking path MTU discovery |
 | Everything resolves but nothing is blocked | Check `make audit` section 4; a feed may have failed validation |
 | [browserleaks.com/dns](https://browserleaks.com/dns) shows your **own ISP's** resolvers | The device or browser is not using the resolver: the setting is off, not saved, or set in a different browser than the one tested. Nothing on the nodes is wrong |

@@ -6,6 +6,9 @@
 #
 #   kdig       DoT, DoH (HTTP/2), DoQ      brew install knot
 #   dnslookup  DoH3 (HTTP/3)               brew install ameshkov/tap/dnslookup
+#   openssl    post-quantum key exchange   OpenSSL 3.5+ (brew install openssl@3);
+#                                          macOS's own /usr/bin/openssl is LibreSSL
+#                                          and cannot, so that check SKIPs
 #
 # kdig cannot do DoH3: its +https is built on libnghttp2, which is HTTP/2 only.
 # dig cannot do QUIC at all. So DoH3 needs a third tool, and it is skipped with a
@@ -102,7 +105,7 @@ else
   B=''; G=''; Y=''; R=''; D=''; N=''
 fi
 
-pass_n=0 fail_n=0 skip_n=0
+pass_n=0 fail_n=0 skip_n=0 known_n=0
 declare -a FAILED=()
 
 pass() {
@@ -117,6 +120,12 @@ fail() {
 skip() {
   printf '  %sSKIP%s %-50s %s\n' "$Y" "$N" "$1" "${2:-}"
   ((skip_n++))
+}
+# A limitation that is understood and cannot be fixed from this repository. Not a
+# FAIL, because nothing here can make it pass; not a PASS, because it is not one.
+known() {
+  printf '  %sKNOWN%s %-49s %s\n' "$Y" "$N" "$1" "${2:-}"
+  ((known_n++))
 }
 section() { printf '\n%s%s%s\n' "$B" "$1" "$N"; }
 
@@ -168,6 +177,39 @@ q_doh3() {
   fi
 }
 
+# --- post-quantum key exchange -----------------------------------------------
+# An OpenSSL that knows X25519MLKEM768 (3.5+). OPENSSL overrides; Homebrew's
+# openssl@3 is keg-only, so look where it lives as well as on PATH.
+PQ_OPENSSL=""
+for c in "${OPENSSL:-}" openssl /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+  [[ -n $c ]] && have "$c" || continue
+  if "$c" list -kem-algorithms 2>/dev/null | grep -q X25519MLKEM768; then
+    PQ_OPENSSL=$(command -v "$c")
+    break
+  fi
+done
+PQ_QUIC=0
+[[ -n $PQ_OPENSSL ]] && "$PQ_OPENSSL" s_client -help 2>&1 | grep -qE '^ *-quic\b' && PQ_QUIC=1
+
+# One handshake offering exactly one group. It completes only if the listener
+# agrees to that group, so the exit status is the answer and nothing is parsed —
+# s_client prints the negotiated group differently over TCP and QUIC. No query
+# is sent, and certificates are not this check's business (Transports does that).
+handshake() { # group port [quic-alpn]
+  local q=() host=$TARGET
+  [[ $host == *:* ]] && host="[$host]"
+  [[ -n ${3:-} ]] && q=(-quic -alpn "$3")
+  timeout 15 "$PQ_OPENSSL" s_client "${q[@]}" -connect "${host}:$2" \
+    -servername "$DOMAIN" -groups "$1" </dev/null >/dev/null 2>&1
+}
+# hybrid | classical | none. A lost packet can fail one handshake, so a hybrid
+# failure is only called classical if X25519 then works and hybrid fails AGAIN.
+kex_of() { # port [quic-alpn]
+  handshake X25519MLKEM768 "$@" && { echo hybrid; return; }
+  handshake X25519 "$@" || { echo none; return; }
+  handshake X25519MLKEM768 "$@" && echo hybrid || echo classical
+}
+
 printf '%sgalena-dns resolver test%s\n' "$B" "$N"
 printf '  domain %s   target %s   cert validation %s\n' \
   "$DOMAIN" "$TARGET" "$( ((INSECURE)) && echo OFF || echo ON)"
@@ -184,6 +226,11 @@ if have dnslookup; then
   pass "dnslookup present" "needed for DoH3"
 else
   skip "dnslookup present" "brew install ameshkov/tap/dnslookup — DoH3 will be skipped"
+fi
+if [[ -n $PQ_OPENSSL ]]; then
+  pass "OpenSSL with ML-KEM present" "$("$PQ_OPENSSL" version 2>&1)$( ((PQ_QUIC)) || echo ' — no QUIC client, DoQ/DoH3 key exchange will be skipped')"
+else
+  skip "OpenSSL with ML-KEM present" "OpenSSL 3.5+ needed (brew install openssl@3) — post-quantum checks will be skipped"
 fi
 
 # ===========================================================================
@@ -217,6 +264,44 @@ if have dnslookup; then
   fi
 else
   skip "DoH3 (HTTP/3)" "dnslookup missing (kdig cannot do HTTP/3)"
+fi
+
+# ===========================================================================
+section "Post-quantum key exchange"
+# ===========================================================================
+# Recorded DNS-over-TLS traffic is a record of query names, and only the key
+# exchange keeps it from being decrypted later by a quantum computer. DoT and DoH
+# get the X25519MLKEM768 hybrid from Debian's OpenSSL 3.5 defaults, not from
+# anything in dnsdist.conf, so this is the check that notices if that changes.
+#
+# DoQ and DoH3 are KNOWN, not FAIL: dnsdist terminates QUIC with quiche and its
+# own statically linked TLS library, which does not negotiate ML-KEM and which
+# dnsdist offers no setting for. Measured 2026-12-07 on both nodes; a control
+# against a third-party DoH3 server succeeded with the same client. If an upgrade
+# fixes it this reports PASS, and the prober should then require it too
+# (PQ_REQUIRED in monitor/galena-probe).
+if [[ -z $PQ_OPENSSL ]]; then
+  skip "post-quantum key exchange" "no OpenSSL 3.5+ found (set OPENSSL=/path/to/openssl)"
+else
+  for spec in "DoT:853:" "DoH:443:" "DoQ:853:doq" "DoH3:443:h3"; do
+    IFS=: read -r label port alpn <<< "$spec"
+    if [[ -n $alpn ]] && ((PQ_QUIC == 0)); then
+      skip "${label} key exchange is post-quantum" "this OpenSSL has no QUIC client"
+      continue
+    fi
+    case $(kex_of "$port" ${alpn:+"$alpn"}) in
+      hybrid)
+        pass "${label} key exchange is post-quantum" "X25519MLKEM768$([[ -n $alpn ]] && echo ' — the QUIC stack gained it; require it in the prober')" ;;
+      classical)
+        if [[ -n $alpn ]]; then
+          known "${label} key exchange is post-quantum" "classical X25519 only — dnsdist's QUIC stack, not this config"
+        else
+          fail "${label} key exchange is post-quantum" "classical X25519 only — sessions recorded now are decryptable later"
+        fi ;;
+      none)
+        skip "${label} key exchange is post-quantum" "no TLS handshake at all — see Transports above" ;;
+    esac
+  done
 fi
 
 # ===========================================================================
@@ -609,8 +694,8 @@ PY
 fi
 
 # ===========================================================================
-printf '\n%sSummary%s  %sPASS %d%s  %sFAIL %d%s  %sSKIP %d%s\n' \
-  "$B" "$N" "$G" "$pass_n" "$N" "$R" "$fail_n" "$N" "$Y" "$skip_n" "$N"
+printf '\n%sSummary%s  %sPASS %d%s  %sFAIL %d%s  %sSKIP %d%s  %sKNOWN %d%s\n' \
+  "$B" "$N" "$G" "$pass_n" "$N" "$R" "$fail_n" "$N" "$Y" "$skip_n" "$N" "$Y" "$known_n" "$N"
 
 if ((fail_n)); then
   printf '\n%sFailures:%s\n' "$R" "$N"

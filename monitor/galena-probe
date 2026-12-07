@@ -12,6 +12,8 @@ Per node:
   blocking              a known ad/tracker domain comes back NXDOMAIN
   cert                  both TLS listeners present a valid certificate for the
                         domain, with days-remaining thresholds
+  pqkex                 DoT and DoH negotiate the X25519MLKEM768 post-quantum
+                        hybrid; DoQ and DoH3 are reported but not required
 
 These are the failures a Route 53 TCP health check cannot see: it proves a port
 accepts connections, not that anything behind it works. Certificate expiry is the
@@ -108,7 +110,10 @@ def run(cmd):
     if not shutil.which(cmd[0]):
         return None, f"{cmd[0]} is not installed"
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=PROCESS_TIMEOUT)
+        # stdin is /dev/null: openssl s_client reads it and would otherwise sit
+        # on an ssh session's stdin under `make monitor-check` until the timeout.
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=PROCESS_TIMEOUT,
+                           stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return None, f"no answer within {PROCESS_TIMEOUT}s"
     return p.returncode, p.stdout + p.stderr
@@ -244,6 +249,80 @@ def check_cert(cfg, ip):
     return OK, detail
 
 
+# --- Post-quantum key exchange -------------------------------------------------
+# Recorded DNS-over-TLS traffic is a record of query names, and only the key
+# exchange keeps it from being decrypted later by a quantum computer. DoT and DoH
+# get X25519MLKEM768 from the nodes' OpenSSL 3.5 defaults, not from anything in
+# dnsdist.conf, so a package or config change could quietly drop it — nothing
+# else here would notice, because clients keep working on X25519.
+#
+# DoQ and DoH3 are classical only: dnsdist terminates QUIC with quiche and its own
+# statically linked TLS library, which does not negotiate ML-KEM and has no
+# setting in dnsdist. Measured 2026-12-07; README "Design choices". They are in
+# the detail line so an upgrade that fixes them shows up, and belong in
+# PQ_REQUIRED once one has.
+PQ_GROUP = "X25519MLKEM768"
+PQ_REQUIRED = ("dot", "doh")
+PQ_LISTENERS = {"dot": (853, None), "doh": (443, None), "doq": (853, "doq"), "doh3": (443, "h3")}
+_openssl_caps = None
+
+
+def openssl_caps():
+    """(has ML-KEM, has a QUIC client), asked of the openssl on PATH once."""
+    global _openssl_caps
+    if _openssl_caps is None:
+        rc, out = run(["openssl", "list", "-kem-algorithms"])
+        mlkem = rc == 0 and PQ_GROUP in out
+        _, helptext = run(["openssl", "s_client", "-help"])
+        quic = bool(re.search(r"^\s*-quic\b", helptext or "", re.M))
+        _openssl_caps = (mlkem, quic)
+    return _openssl_caps
+
+
+def handshake(cfg, ip, group, port, alpn):
+    """True if a handshake offering ONLY `group` completes. The exit status is
+    the whole answer: s_client prints the negotiated group differently over TCP
+    and QUIC, and a server that does not support the group cannot complete. No
+    query is sent; certificate validity is check_cert's job."""
+    cmd = ["openssl", "s_client", "-connect", f"{ip}:{port}",
+           "-servername", cfg["domain"], "-groups", group]
+    if alpn:
+        cmd[2:2] = ["-quic", "-alpn", alpn]
+    rc, _ = run(cmd)
+    return rc == 0
+
+
+def kex_of(cfg, ip, transport):
+    """'hybrid', 'classical' or 'none'. The monitor's path loses packets (see
+    query()), so a failed hybrid handshake is only called classical when X25519
+    then succeeds and hybrid fails a second time."""
+    port, alpn = PQ_LISTENERS[transport]
+    if handshake(cfg, ip, PQ_GROUP, port, alpn):
+        return "hybrid"
+    if not handshake(cfg, ip, "X25519", port, alpn):
+        return "none"
+    return "hybrid" if handshake(cfg, ip, PQ_GROUP, port, alpn) else "classical"
+
+
+def check_pqkex(cfg, ip):
+    mlkem, quic = openssl_caps()
+    if not mlkem:
+        # WARN, not OK: a check that cannot run must not look like one that passed.
+        return WARN, f"openssl on this host lacks {PQ_GROUP}; install OpenSSL 3.5+ to check"
+    found = {}
+    for t in PQ_LISTENERS:
+        if PQ_LISTENERS[t][1] and not quic:
+            found[t] = "untested"
+            continue
+        found[t] = kex_of(cfg, ip, t)
+    detail = ", ".join(f"{t} {k}" for t, k in found.items())
+    # "none" on a required transport is a reachability failure, and the
+    # transport check already FAILs for it; doubling it here would only add noise.
+    if any(found[t] == "classical" for t in PQ_REQUIRED):
+        return WARN, detail + " — recorded sessions decryptable by a future quantum computer"
+    return OK, detail
+
+
 def with_retry(fn):
     status, detail = fn()
     if status == FAIL:
@@ -260,6 +339,9 @@ def run_checks(cfg):
             ("dnssec", lambda: check_dnssec(cfg, ip)),
             ("blocking", lambda: check_blocking(cfg, ip)),
             ("cert", lambda: check_cert(cfg, ip)),
+            # WARN at worst, so it never withholds the heartbeat: a lost
+            # post-quantum hybrid is a confidentiality regression, not an outage.
+            ("pqkex", lambda: check_pqkex(cfg, ip)),
         ]
         for name, fn in checks:
             results[f"{node}/{name}"] = with_retry(fn)
