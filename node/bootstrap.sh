@@ -609,27 +609,49 @@ systemctl is-active --quiet dnsdist || die "dnsdist did not start — journalctl
 ok "dnsdist running"
 
 # --------------------------------------------------------------------------
-# Stats collector keys
+# Root's authorized_keys: admin hosts and stats collectors
 # --------------------------------------------------------------------------
-step "Stats collector keys"
+step "SSH keys"
 
 install -m 0755 "${REPO}/bin/dump-stats.sh" /usr/local/sbin/galena-dump-stats
 install -d -m 0700 /root/.ssh
 touch /root/.ssh/authorized_keys
 chmod 600 /root/.ssh/authorized_keys
 
+AK_BEGIN="# BEGIN galena admin keys (managed by bootstrap.sh)"
+AK_END="# END galena admin keys"
 SC_BEGIN="# BEGIN galena stats collector (managed by bootstrap.sh)"
 SC_END="# END galena stats collector"
 
-# Only the marked block is rewritten, so the admin key Hetzner injected when the
-# server was created is never touched. Losing that would mean losing the only
-# way back in, and server ssh_keys cannot be changed without a replacement.
-sc_tmp=$(mktemp)
-awk -v b="$SC_BEGIN" -v e="$SC_END" '
-  $0 == b { skip = 1; next }
-  $0 == e { skip = 0; next }
-  !skip   { print }
-' /root/.ssh/authorized_keys > "$sc_tmp"
+# Only the marked blocks are rewritten, so the admin key Hetzner injected when
+# the server was created is never touched. Losing that would mean losing the
+# only way back in, and server ssh_keys cannot be changed without a replacement.
+# That is also why a deploy cannot lock out the operator running it: removing
+# every key from admin_ssh_keys still leaves the injected one.
+ak_tmp=$(mktemp)
+awk -v ab="$AK_BEGIN" -v ae="$AK_END" -v sb="$SC_BEGIN" -v se="$SC_END" '
+  $0 == ab || $0 == sb { skip = 1; next }
+  $0 == ae || $0 == se { skip = 0; next }
+  !skip                { print }
+' /root/.ssh/authorized_keys > "$ak_tmp"
+
+# Admin keys: an unrestricted root login, the same as the injected key. Written
+# as bare keys with no options, and the check below holds that to be true.
+if [[ -n ${GALENA_ADMIN_SSH_KEYS_B64:-} ]] \
+  && ak_keys=$(printf '%s' "$GALENA_ADMIN_SSH_KEYS_B64" | base64 -d 2>/dev/null) \
+  && [[ -n ${ak_keys//[[:space:]]/} ]]; then
+  {
+    printf '%s\n' "$AK_BEGIN"
+    while IFS= read -r ak_key; do
+      [[ -n ${ak_key//[[:space:]]/} ]] || continue
+      printf '%s\n' "$ak_key"
+    done <<< "$ak_keys"
+    printf '%s\n' "$AK_END"
+  } >> "$ak_tmp"
+  ok "$(awk -v b="$AK_BEGIN" -v e="$AK_END" '$0==b{i=1;next} $0==e{i=0;next} i' "$ak_tmp" | wc -l | tr -d ' ') admin key(s), unrestricted root"
+else
+  ok "no additional admin keys configured (managed block removed if it existed)"
+fi
 
 if [[ -n ${GALENA_STATS_SSH_KEYS_B64:-} ]] \
   && sc_keys=$(printf '%s' "$GALENA_STATS_SSH_KEYS_B64" | base64 -d 2>/dev/null) \
@@ -643,29 +665,57 @@ if [[ -n ${GALENA_STATS_SSH_KEYS_B64:-} ]] \
       printf 'command="/usr/local/sbin/galena-dump-stats",restrict %s\n' "$sc_key"
     done <<< "$sc_keys"
     printf '%s\n' "$SC_END"
-  } >> "$sc_tmp"
-  ok "$(grep -c '^command="/usr/local/sbin/galena-dump-stats"' "$sc_tmp") collector key(s), pinned to galena-dump-stats"
+  } >> "$ak_tmp"
+  ok "$(grep -c '^command="/usr/local/sbin/galena-dump-stats"' "$ak_tmp") collector key(s), pinned to galena-dump-stats"
 else
   ok "no collector keys configured (managed block removed if it existed)"
 fi
 
-install -m 0600 "$sc_tmp" /root/.ssh/authorized_keys
-rm -f "$sc_tmp"
-
-# Prove the pinning rather than trust the file we just wrote: a key in the
-# managed block without a forced command would be a root shell on a resolver
-# handed to an analytics host.
-if grep -qF "$SC_BEGIN" /root/.ssh/authorized_keys; then
+# Prove the result rather than trust the loops above, and do it BEFORE the file
+# goes live: checking after install would leave a bad file in place when die()
+# stops the run. A key in the collector block without its forced command would
+# be a root shell on a resolver handed to an analytics host. Terraform already
+# refuses a key that is in both lists, but sshd honours the FIRST line matching
+# a key, so check again here: the same key in the admin block, which comes
+# first, would quietly unpin it.
+if grep -qF "$SC_BEGIN" "$ak_tmp"; then
   if awk -v b="$SC_BEGIN" -v e="$SC_END" '
        $0 == b { inb = 1; next }
        $0 == e { inb = 0; next }
        inb && $0 !~ /^command="\/usr\/local\/sbin\/galena-dump-stats",restrict / { bad = 1 }
        END { exit !bad }
-     ' /root/.ssh/authorized_keys; then
+     ' "$ak_tmp"; then
     die "a key in the managed collector block is not pinned to galena-dump-stats"
   fi
   ok "every collector key is command-pinned and restricted"
 fi
+
+if grep -qF "$AK_BEGIN" "$ak_tmp"; then
+  # An admin line must start with the key type; anything else means options
+  # (from=, command=, ...) got in, and the block no longer says what it does.
+  if awk -v b="$AK_BEGIN" -v e="$AK_END" '
+       $0 == b { inb = 1; next }
+       $0 == e { inb = 0; next }
+       inb && $0 !~ /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp[0-9]+) AAAA/ { bad = 1 }
+       END { exit !bad }
+     ' "$ak_tmp"; then
+    die "a line in the managed admin block is not a bare public key"
+  fi
+  # Field 2 is the key itself whatever the comment says. A collector line has
+  # options in front, so its key is field 3.
+  dup=$(awk -v ab="$AK_BEGIN" -v ae="$AK_END" -v sb="$SC_BEGIN" -v se="$SC_END" '
+          $0 == ab { a = 1; next } $0 == ae { a = 0; next }
+          $0 == sb { s = 1; next } $0 == se { s = 0; next }
+          a { admin[$2] = 1 }
+          s { coll[$3] = 1 }
+          END { for (k in coll) if (k in admin) print k }
+        ' "$ak_tmp")
+  [[ -z $dup ]] || die "a collector key is also in the admin block, which would give it a root shell"
+  ok "every admin key is a bare key, and none is also a collector key"
+fi
+
+install -m 0600 "$ak_tmp" /root/.ssh/authorized_keys
+rm -f "$ak_tmp"
 
 # --------------------------------------------------------------------------
 # Verification
