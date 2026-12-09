@@ -609,6 +609,61 @@ systemctl is-active --quiet dnsdist || die "dnsdist did not start — journalctl
 ok "dnsdist running"
 
 # --------------------------------------------------------------------------
+# SSH: post-quantum key exchange only
+# --------------------------------------------------------------------------
+# What crosses SSH to a node is the most valuable thing to record today and
+# decrypt once a large quantum computer exists: `make deploy` sends the ACME IAM
+# key over it, and admin sessions see everything else. The DNS listeners have
+# their own post-quantum check under "Verifying" below.
+#
+# Hybrids only, so nothing here is weaker than X25519 alone: ML-KEM-768 (FIPS 203)
+# first, then Streamlined NTRU Prime, which OpenSSH has had since 8.5 and which is
+# what an 8.9 admin host (Ubuntu 22.04) can offer. The Makefile prefers these on
+# the client side and refuses to deploy from a client that has neither, so the
+# machine running this cannot lock itself out. A second admin host
+# (admin_ssh_keys) or a stats collector on an older OpenSSH can, and that guard
+# does not reach them: README "A second admin host" and "Exporting counters".
+#
+# Only names this sshd knows are written, because an unknown name makes sshd
+# reject the whole file. Debian 13's OpenSSH 10.0 knows all three.
+step "Requiring post-quantum SSH key exchange"
+PQ_KEX_CONF=/etc/ssh/sshd_config.d/00-galena-pq-kex.conf
+supported_kex=$(ssh -Q kex 2>/dev/null || true)
+pq_kex=""
+for a in mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do
+  grep -qxF "$a" <<< "$supported_kex" && pq_kex="${pq_kex:+${pq_kex},}${a}"
+done
+if [[ -z $pq_kex ]]; then
+  # Requiring an algorithm sshd does not have would lock everyone out. Leave
+  # the defaults rather than do that, and say so.
+  rm -f "$PQ_KEX_CONF"
+  warn "this OpenSSH supports no post-quantum key exchange; leaving sshd defaults"
+else
+  cat > "$PQ_KEX_CONF" <<EOF
+# Managed by galena-dns bootstrap.sh. Hybrid post-quantum key exchange only:
+# a session recorded today cannot be decrypted later by a quantum computer.
+KexAlgorithms ${pq_kex}
+EOF
+  chmod 0644 "$PQ_KEX_CONF"
+  # sshd -t before any reload: a config sshd rejects would leave the running
+  # daemon up but fail the next restart, which is a lockout on a delay.
+  if ! sshd_err=$(sshd -t 2>&1); then
+    rm -f "$PQ_KEX_CONF"
+    die "sshd rejected the key-exchange drop-in, so it was removed: ${sshd_err}"
+  fi
+  # sshd keeps the FIRST value it reads for a keyword, and sshd_config.d files
+  # are read in name order. Something sorting earlier could silently win, so
+  # assert the effective value rather than trust the file.
+  effective=$(sshd -T 2>/dev/null | awk '$1 == "kexalgorithms" { print $2 }')
+  [[ $effective == "$pq_kex" ]] \
+    || die "sshd's effective KexAlgorithms is '${effective}', not '${pq_kex}' — another file in /etc/ssh/sshd_config.d overrides it"
+  # reload, not restart: this session stays up either way, but reload never
+  # drops the listener.
+  systemctl reload ssh || die "could not reload sshd"
+  ok "sshd KexAlgorithms ${pq_kex}"
+fi
+
+# --------------------------------------------------------------------------
 # Root's authorized_keys: admin hosts and stats collectors
 # --------------------------------------------------------------------------
 step "SSH keys"
@@ -738,6 +793,51 @@ if ss -lntu 2>/dev/null | awk '{print $5}' | grep -E ':53$' | grep -qvE '^(127\.
   die "something is listening on port 53 on a non-loopback address"
 fi
 ok "port 53 is loopback-only"
+
+# Post-quantum key exchange on the listeners. Recorded DNS-over-TLS traffic is a
+# record of query names, and only the key exchange keeps it from being decrypted
+# later by a quantum computer. Nothing in dnsdist.conf asks for this: DoT and DoH
+# get X25519MLKEM768 from OpenSSL 3.5's defaults, which a different TLS library
+# or a future ciphers/groups setting could silently undo. So prove it here, with a
+# handshake that offers ONLY the hybrid group — it completes only if the listener
+# agrees to ML-KEM. No query is sent.
+#
+# DoQ and DoH3 do not: dnsdist's QUIC stack is quiche, statically linked with its
+# own TLS library, which does not negotiate ML-KEM and which dnsdist gives no way
+# to configure. Measured from outside on 2026-12-07 with OpenSSL 4.0: hybrid-only
+# fails on both, X25519 succeeds. Reported, not failed, since nothing here can
+# change it; when an upgrade fixes it, this line says so.
+printf '    %s+%s OpenSSL %s; dnsdist links %s\n' "$G" "$N" \
+  "$(openssl version 2>/dev/null | awk '{print $2}')" \
+  "$(ldd "$(command -v dnsdist)" 2>/dev/null | awk '/libssl/ { print $1; exit }')"
+pq_handshake() { # port [quic-alpn]
+  local q=()
+  [[ -n ${2:-} ]] && q=(-quic -alpn "$2")
+  timeout 10 openssl s_client "${q[@]}" -connect "127.0.0.1:$1" \
+    -servername "$GALENA_DOMAIN" -groups X25519MLKEM768 </dev/null >/dev/null 2>&1
+}
+if ! openssl list -kem-algorithms 2>/dev/null | grep -q X25519MLKEM768; then
+  warn "this OpenSSL has no X25519MLKEM768; cannot check post-quantum key exchange"
+else
+  for spec in "853::DoT" "443::DoH"; do
+    IFS=: read -r port alpn label <<< "$spec"
+    if pq_handshake "$port"; then
+      ok "${label} negotiates X25519MLKEM768 (post-quantum hybrid)"
+    else
+      warn "${label} does NOT negotiate X25519MLKEM768 — recorded sessions are"
+      warn "decryptable by a future quantum computer. Check dnsdist's TLS provider"
+      warn "and that it links Debian's OpenSSL (above)."
+    fi
+  done
+  for spec in "853:doq:DoQ" "443:h3:DoH3"; do
+    IFS=: read -r port alpn label <<< "$spec"
+    if pq_handshake "$port" "$alpn"; then
+      ok "${label} negotiates X25519MLKEM768 — the QUIC stack gained it; add it to PQ_REQUIRED in monitor/galena-probe"
+    else
+      printf '    %s-%s %s\n' "$Y" "$N" "${label}: classical X25519 only (dnsdist's QUIC stack; known, see README)"
+    fi
+  done
+fi
 
 mem_avail_kb=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
 unbound_rss_kb=$(ps -o rss= -C unbound 2>/dev/null | awk '{s+=$1} END{print s+0}')

@@ -711,6 +711,10 @@ variable "stats_collector_ssh_keys" {
     rather than user_data, which only runs on first boot and is ignored after
     creation; server ssh_keys cannot be used because changing that forces
     Hetzner to replace the server.
+
+    The collector's ssh client must support a post-quantum key exchange
+    (OpenSSH 8.5 or newer): bootstrap.sh makes sshd on the nodes accept nothing
+    else, and an older client is refused with "no matching key exchange method".
   EOT
   type        = list(string)
   default     = []
@@ -751,6 +755,9 @@ variable "admin_ssh_keys" {
 
     Reaching port 22 at all still requires coming from admin_cidr. A host
     elsewhere gets there through that address, e.g. `ProxyJump` to it.
+
+    That host's ssh client must support a post-quantum key exchange (OpenSSH
+    8.5 or newer): bootstrap.sh makes sshd on the nodes accept nothing else.
   EOT
   type        = list(string)
   default     = []

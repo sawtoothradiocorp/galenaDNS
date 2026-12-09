@@ -9,8 +9,34 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 TF      := terraform -chdir=terraform
-SSH_OPT := -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10
 REMOTE  := /opt/galena
+
+# Post-quantum SSH key exchange, preferred over everything else this ssh client
+# supports. These sessions carry long-lived secrets — the nodes' ACME key in
+# `deploy`, the prober's key in `monitor-key` — and anything recorded under a
+# classical key exchange can be decrypted later by whoever owns a large enough
+# quantum computer. Both algorithms are hybrids with X25519, so neither is weaker
+# than what they replace.
+#
+# Why prepend (`^`) instead of letting the client choose: the server takes the
+# CLIENT's first choice that it also supports. OpenSSH 8.9 (Ubuntu 22.04, an admin
+# host here) supports sntrup761x25519 but lists it after curve25519, so its
+# sessions to a node would settle on classical X25519 although both ends could
+# do better — inferred from `ssh -G` on 2026-12-07, not observed on a live
+# session. OpenSSH 9.9+ already prefers
+# mlkem768x25519, so for those clients this changes nothing.
+#
+# Only names this client reports in `ssh -Q kex` go in: 8.9 rejects the
+# unknown `mlkem768x25519-sha256` with "Unsupported KEX algorithm" rather than
+# skipping it. Empty when the client has none, and `deploy` refuses in that case,
+# because bootstrap.sh makes the nodes require one of these.
+SSH_PQ_KEX := $(shell kex=$$(ssh -Q kex 2>/dev/null) || true; out=; \
+	for a in mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do \
+		grep -qxF "$$a" <<< "$$kex" && out=$${out:+$$out,}$$a; \
+	done; printf '%s' "$$out")
+
+SSH_OPT := -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 \
+	$(if $(SSH_PQ_KEX),-o KexAlgorithms=^$(SSH_PQ_KEX))
 
 # Hetzner's API does not publish host keys, so first contact has to trust DNS and
 # the network. accept-new pins the key from then on; a later change will fail loudly.
@@ -126,6 +152,16 @@ deploy: ## Push node/ and run bootstrap.sh on every node
 		echo "       which would break renewal silently. Use a long-lived IAM user key"; \
 		echo "       scoped to TXT records only (see README), or set manage_dns_records=false"; \
 		echo "       and handle ACME yourself."; \
+		exit 1; \
+	fi
+	@# bootstrap.sh makes sshd on the node accept ONLY post-quantum key exchange.
+	@# Deploying from a client that cannot do one would succeed in this session
+	@# and then lock this machine out of the next. Refuse before touching anything.
+	@if [ -z "$(SSH_PQ_KEX)" ]; then \
+		echo "ERROR: this ssh client supports no post-quantum key exchange"; \
+		echo "       (mlkem768x25519-sha256 or sntrup761x25519-sha512), and the nodes"; \
+		echo "       require one after deploy, so this machine would be locked out."; \
+		echo "       Use OpenSSH 8.5 or newer: $$(ssh -V 2>&1)"; \
 		exit 1; \
 	fi
 	@# node.env and rpz-manifest.tsv below come from `terraform output`, and outputs
