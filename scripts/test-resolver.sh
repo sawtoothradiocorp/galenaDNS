@@ -465,7 +465,15 @@ section "Tunnelling limits"
 # of MAX+1 refused — because an off-by-one either way is invisible otherwise.
 # Names are random labels under $CONTROL, so each is a cache miss that reaches
 # the upstream once: two queries a run, negligible.
-if ((TUNNEL_MAX > 0)); then
+#
+# Both checks query over DoT with kdig. Without it every rcode comes back empty,
+# which read as "returned nothing, expected REFUSED": a FAIL that says the node
+# is wrong when only this machine is. Measured 2026-12-09 from an admin host
+# without kdig, against nodes whose audit counted the same rules refusing
+# traffic. So a missing kdig is a SKIP here, as it is everywhere else.
+if ! have kdig; then
+  skip "long query names refused" "kdig missing"
+elif ((TUNNEL_MAX > 0)); then
   read -r t_at t_over < <(python3 - "$TUNNEL_MAX" "$CONTROL" <<'PY'
 import random, string, sys
 mx, suffix = int(sys.argv[1]), sys.argv[2]
@@ -496,7 +504,9 @@ PY
 else
   skip "long query names refused" "tunnel_max_qname_bytes = 0"
 fi
-if ((TUNNEL_QTYPES)); then
+if ! have kdig; then
+  skip "tunnel record types refused" "kdig missing"
+elif ((TUNNEL_QTYPES)); then
   r_null=$(rcode_of "$(q_dot "$CONTROL" TYPE10)")
   r_priv=$(rcode_of "$(q_dot "$CONTROL" TYPE65399)")
   r_txt=$(rcode_of "$(q_dot "$CONTROL" TXT)")
