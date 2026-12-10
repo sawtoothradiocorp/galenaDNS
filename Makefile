@@ -171,8 +171,14 @@ deploy: ## Push node/ and run bootstrap.sh on every node
 	@# values and reports success, which is exactly how a posture change can appear
 	@# to deploy while the node keeps running the old one. `plan -detailed-exitcode`
 	@# exits 2 when anything, outputs included, is not current.
-	@$(TF) plan -input=false -detailed-exitcode >/dev/null 2>&1; \
-	case $$? in \
+	@#
+	@# The status is caught with `|| rc=$$?` because recipes run under `bash -e`
+	@# (.SHELLFLAGS): with `plan; case $$? in` the shell exited on plan's non-zero
+	@# status before reaching the case, so the guard refused correctly but printed
+	@# none of the explanations below, only "make: *** [Makefile:NNN: deploy]
+	@# Error 1". Seen 2026-12-09 with an expired SSO session.
+	@rc=0; $(TF) plan -input=false -detailed-exitcode >/dev/null 2>&1 || rc=$$?; \
+	case $$rc in \
 		0) ;; \
 		2) echo "ERROR: Terraform state is behind the configuration, so the settings"; \
 		   echo "       pushed to the node would be the PREVIOUS ones. Run 'make apply'"; \
