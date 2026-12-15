@@ -271,6 +271,66 @@ if [[ -n $upstreams ]]; then
     warn "live DoT session to upstream" "none established right now (normal when idle)"
   fi
 
+  # Post-quantum key exchange on the forwarding link. It carries every query
+  # name this node resolves (without client addresses), so a recording of it is
+  # the same harvest-now-decrypt-later target as a client's own DoT session.
+  #
+  # unbound links Debian's OpenSSL 3.5 and sets no groups, so it OFFERS
+  # X25519MLKEM768 first: seen in live ClientHellos to Quad9 from both nodes on
+  # 2026-12-15. Whether the hybrid is USED is the upstream's choice, and for an
+  # anycast upstream that is per site. The same day, Quad9's site nearest
+  # Falkenstein accepted it on all four addresses and the site nearest Helsinki
+  # on none. Nothing here selects the site, so this warns rather than fails.
+  # Requiring the hybrid (an OpenSSL groups setting for unbound) would make every
+  # handshake fail at a site without it, and with forward-first: no every query
+  # would then SERVFAIL.
+  #
+  # The test is a handshake offering ONLY the hybrid group, then a classical one
+  # to tell "classical" from "unreachable". No query is sent. It shows what the
+  # upstream accepts, not what unbound offers. If unbound ever stopped offering
+  # the hybrid (a groups setting, another TLS library), this would still pass.
+  upstream_kex() { # forward_tls_upstreams entry, e.g. 9.9.9.9@853#dns.quad9.net
+    local u=$1 addr port host sni=()
+    addr=${u%%[@#]*}
+    port=853
+    [[ $u == *@* ]] && { port=${u#*@}; port=${port%%#*}; }
+    [[ $u == *#* ]] && sni=(-servername "${u##*#}")
+    host=$addr
+    [[ $addr == *:* ]] && host="[$addr]"
+    if timeout 10 openssl s_client -connect "$host:$port" "${sni[@]}" \
+      -groups X25519MLKEM768 </dev/null >/dev/null 2>&1; then
+      echo hybrid
+    elif timeout 10 openssl s_client -connect "$host:$port" "${sni[@]}" \
+      -groups X25519:P-256 </dev/null >/dev/null 2>&1; then
+      echo classical
+    else
+      echo unreachable
+    fi
+  }
+  if ! openssl list -kem-algorithms 2>/dev/null | grep -q X25519MLKEM768; then
+    warn "upstream key exchange is post-quantum" "this OpenSSL has no X25519MLKEM768; cannot check"
+  else
+    kex_hybrid=() kex_classical=() kex_unreachable=()
+    for u in $upstreams; do
+      case $(upstream_kex "$u") in
+        hybrid) kex_hybrid+=("${u%%[@#]*}") ;;
+        classical) kex_classical+=("${u%%[@#]*}") ;;
+        *) kex_unreachable+=("${u%%[@#]*}") ;;
+      esac
+    done
+    kex_n=$((${#kex_hybrid[@]} + ${#kex_classical[@]}))
+    if ((kex_n == 0)); then
+      warn "upstream key exchange is post-quantum" "no upstream completed a test handshake"
+    elif ((${#kex_classical[@]} == 0)); then
+      pass "upstream key exchange is post-quantum" "${kex_n}/${kex_n} accept X25519MLKEM768"
+    else
+      warn "upstream key exchange is post-quantum" "classical X25519 from ${kex_classical[*]} (${#kex_hybrid[@]}/${kex_n} hybrid)"
+      note "the upstream site this node reaches lacks ML-KEM, so query names on this link"
+      note "could be decrypted later. No setting here selects an anycast site; see README"
+    fi
+    ((${#kex_unreachable[@]} == 0)) || note "no test handshake completed with: ${kex_unreachable[*]}"
+  fi
+
   # Under forwarding, an authoritative server must NOT see this node: it should
   # see the upstream. Seeing ourselves means we are recursing despite the config.
   if [[ -z $seen ]]; then

@@ -837,6 +837,36 @@ else
       printf '    %s-%s %s\n' "$Y" "$N" "${label}: classical X25519 only (dnsdist's QUIC stack; known, see README)"
     fi
   done
+
+  # The forwarding link to the upstream carries every query name. unbound offers
+  # the hybrid first (OpenSSL 3.5 defaults), but an anycast upstream decides per
+  # site: on 2026-12-15 Quad9's site nearest Falkenstein accepted it and the one
+  # nearest Helsinki did not. Reported, not warned, because nothing here selects
+  # the site. privacy-audit.sh section 3 carries the full reasoning and repeats
+  # this check on every `make audit`.
+  if [[ -n ${GALENA_FORWARD_UPSTREAMS:-} ]]; then
+    up_hybrid=() up_classical=() up_none=()
+    for u in ${GALENA_FORWARD_UPSTREAMS}; do
+      a=${u%%[@#]*} p=853 sni=()
+      [[ $u == *@* ]] && { p=${u#*@}; p=${p%%#*}; }
+      [[ $u == *#* ]] && sni=(-servername "${u##*#}")
+      h=$a
+      [[ $a == *:* ]] && h="[$a]"
+      if timeout 10 openssl s_client -connect "$h:$p" "${sni[@]}" -groups X25519MLKEM768 </dev/null >/dev/null 2>&1; then
+        up_hybrid+=("$a")
+      elif timeout 10 openssl s_client -connect "$h:$p" "${sni[@]}" -groups X25519:P-256 </dev/null >/dev/null 2>&1; then
+        up_classical+=("$a")
+      else
+        up_none+=("$a")
+      fi
+    done
+    if ((${#up_hybrid[@]} > 0 && ${#up_classical[@]} == 0)); then
+      ok "upstream DoT negotiates X25519MLKEM768 (${#up_hybrid[@]}/${#up_hybrid[@]} reachable upstreams)"
+    elif ((${#up_classical[@]} > 0)); then
+      printf '    %s-%s %s\n' "$Y" "$N" "upstream DoT: classical X25519 from ${up_classical[*]} (anycast site lacks ML-KEM; see README)"
+    fi
+    ((${#up_none[@]} == 0)) || warn "no test handshake completed with upstream(s): ${up_none[*]}"
+  fi
 fi
 
 mem_avail_kb=$(awk '/MemAvailable/{print $2}' /proc/meminfo)

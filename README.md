@@ -813,7 +813,10 @@ FAIL:
      transport is TLS, every upstream carries a `#tls-auth-name` so the
      certificate is verified rather than opportunistic, `forward-first: no` so an
      unreachable upstream cannot cause a silent cleartext fallback, and —
-     behaviourally — an authoritative server does *not* report this node's address
+     behaviourally — an authoritative server does *not* report this node's address.
+     Also whether each upstream accepts post-quantum key exchange: WARN, not FAIL,
+     if any does not, since the site an anycast upstream answers from is not
+     chosen here (see "Design choices")
    - full recursion (`forward_tls_upstreams = []`): no forward zone exists, and an
      authoritative server *does* report this node's address
 
@@ -971,6 +974,16 @@ post-quantum replacement yet.
   while the same client completes a hybrid-only DoH3 handshake with a third-party
   resolver. Until upstream changes that, DoT and DoH are the post-quantum
   transports.
+- **The upstream link** (unbound to `forward_tls_upstreams`) carries every query
+  name the node resolves. unbound offers X25519MLKEM768 first, from the same
+  OpenSSL defaults. Whether it gets it is the upstream's choice, made per site for
+  an anycast resolver. On 2026-12-15, live handshakes from fsn1-a to Quad9 settled
+  on X25519MLKEM768 and those from hel1-a on X25519: the Quad9 site nearest
+  Helsinki did not accept the hybrid on any of its four addresses. No setting
+  selects the site. Requiring the hybrid would make every handshake fail there,
+  and with `forward-first: no` every query would SERVFAIL. So `make audit` and
+  `bootstrap.sh` report it, and the remedy, if one is needed before the provider
+  catches up, is a different upstream for that node.
 - **TLS 1.2 clients** get classical ECDHE; the hybrid exists only in TLS 1.3.
 - **Admin SSH** carries the nodes' ACME key on every `make deploy`, so `bootstrap.sh`
   makes sshd accept only hybrid key exchange — `mlkem768x25519-sha256`, then
@@ -1179,6 +1192,7 @@ automatically — change a pin here and change the badge with it.
 | `make deploy` refuses: no post-quantum key exchange | This machine's OpenSSH is older than 8.5. The nodes accept only hybrid key exchange, so it would be locked out after deploy. Upgrade OpenSSH, or deploy from another host |
 | `ssh` to a node fails with `no matching key exchange method found` | The client is older than OpenSSH 8.5, or its `KexAlgorithms` excludes the hybrids. Typical for a stats collector or a new admin host. `make ssh` and friends pass the right option themselves |
 | `bootstrap.sh` warns DoT or DoH does not negotiate X25519MLKEM768 | dnsdist is no longer using Debian's OpenSSL 3.5 defaults — a different TLS provider, a package built against another library, or a ciphers/groups setting. Its output shows which `libssl` dnsdist links |
+| `make audit` warns "upstream key exchange is post-quantum" | The upstream site this node reaches does not accept X25519MLKEM768. With an anycast upstream such as Quad9 that depends on where the node is, not on this config. It clears by itself when the provider updates that site. To fix it sooner, choose a different upstream for that node; requiring the hybrid instead would make every lookup SERVFAIL |
 | DoT/DoH work, DoQ/DoH3 hang for some users | ICMP being dropped upstream of the node, breaking path MTU discovery |
 | Everything resolves but nothing is blocked | Check `make audit` section 4; a feed may have failed validation |
 | [browserleaks.com/dns](https://browserleaks.com/dns) shows your **own ISP's** resolvers | The device or browser is not using the resolver: the setting is off, not saved, or set in a different browser than the one tested. Nothing on the nodes is wrong |
