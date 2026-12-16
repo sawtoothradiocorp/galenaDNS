@@ -363,31 +363,50 @@ Not code. All of it blocks "lightly advertised", none of it blocks personal use.
   blunts that. The server cannot change the size of the query the client already
   sent, and it cannot hide how many lookups a page makes or when.
 
-  Queries toward Quad9 are already padded. unbound's default `pad-queries: yes`
-  (block size 128) is live on both nodes, checked 2026-09-28, so the name's
-  length does not show on that uplink. `pad-responses` is on too and does nothing
-  for clients: unbound only pads answers to queries it received over TLS, and
-  dnsdist has already unwrapped those onto plain DNS on loopback.
+  Queries toward Quad9 are already padded. `pad-queries: yes` (block size 128)
+  is set in `unbound.conf.tmpl`. `make audit` asserts it and checks the packets:
+  a short name and one 48 bytes longer must leave toward the upstream at the
+  same size. `pad-responses` is on too and does nothing for clients. unbound
+  pads an answer only when it received the query over TLS *and* the query
+  already carried an EDNS padding option. dnsdist has already unwrapped the
+  client onto plain DNS on loopback, so neither is true. The audit sends both
+  kinds of DoT query and fails if either answer carries a padding option.
 
   The padding belongs in dnsdist, on the way back to the client. `padResponses`
-  does it for DoT, DoH, DoQ and DoH3, rounding every response to a multiple of
-  468 bytes (RFC 8467), including answers the client did not ask to have padded.
+  does it for DoT, DoH, DoQ and DoH3, rounding to a multiple of 468 bytes
+  (RFC 8467's block-length strategy, on the RFC 7830 option). It pads every
+  answer that carries an EDNS OPT record, whether or not the query asked to be
+  padded. Read in dnsdist master on 2026-12-15: `padResponses` gates the call in
+  `dnsdist-packet-processing.cc`, and `addEDNSPadding` in `dnsdist-edns.cc`
+  checks only that the answer has an OPT record and no padding option yet. An
+  answer to a query with no EDNS at all goes back at its real size, having no
+  OPT record to carry the option, and so does one where dnsdist itself added the
+  EDNS record. That is unreleased code; read it again when 2.2.0 is tagged.
+
   It is a 2.2 feature, and there is still no 2.2 to install. Re-checked
-  2026-10-16: upstream has tagged nothing past `dnsdist-2.2.0-alpha0` — no beta,
-  no release candidate — and repo.powerdns.com publishes no `dnsdist-22` suite
-  for any codename. Trixie has no `-master` suite either, unlike bookworm and
-  bullseye, so a prerelease will not show up there ahead of the release. The
-  newest stable package is 2.1.3, which is what the nodes run
-  (`trixie-dnsdist-21`); it was 2.1.2 when this was first written.
-  Rewriting the EDNS OPT record in Lua on 2.1 would be the same feature,
-  maintained here, on the path every answer takes.
+  2026-12-15: upstream has tagged nothing past `dnsdist-2.2.0-alpha0` — no beta,
+  no release candidate — and repo.powerdns.com publishes no `dnsdist-22` suite.
+  It does now publish `trixie-dnsdist-master`, nightly builds versioned
+  `2.2.0~alpha0+master…`; those are not a release and do not count. The newest
+  stable package is 2.1.4, which is what the nodes run (`trixie-dnsdist-21`); it
+  was 2.1.2 when this was first written. Rewriting the EDNS OPT record in Lua on
+  2.1 would be the same feature, maintained here, on the path every answer takes.
 
   **Done:** repo.powerdns.com is publishing a stable 2.2 — a release, not an
   alpha or a release candidate. Point `node/bootstrap.sh` at `dnsdist-22`, set
   `padResponses = true` on all four listener families in
   `node/dnsdist/dnsdist.conf.tmpl`, and confirm with `kdig` that an ordinary
   answer and a blocked name both come back at a multiple of 468 bytes, on a
-  cache hit as well as a miss.
+  cache hit as well as a miss, both when the query is padded (`+padding`, kdig's
+  default over TLS) and when it is not (`+nopadding`, which still sends EDNS).
+  Only `+noedns` should come back at its real size. The audit currently fails a
+  client answer that carries a padding option (`DoT answer omits padding` in
+  `node/bin/privacy-audit.sh`); change that so both of its answers must be a
+  multiple of 468. Then rewrite the size paragraph in docs/PRIVACY.md and the
+  "Who sees what" paragraph on the klix-hq page
+  (`klix-hq/public/galena-dns.html`, served at
+  <https://sawtoothradiocorp.com/galena-dns>), which currently describe answers
+  as unrounded.
 
 - **CAA could pin the ACME account, and deliberately does not.** The record in
   `terraform/dns.tf` names the CA and the validation method. RFC 8657's third
