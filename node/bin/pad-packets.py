@@ -15,7 +15,13 @@ a tab, then the reason. A single size (or two sizes a whole block apart) is
 padding working. Two sizes apart by about the extra label is padding absent.
 Anything else is not evidence either way.
 
-`--self-test` checks the parser and the classifier without a network.
+`self-test` checks the parser and the classifier without a network.
+
+Loopback is never read. It carries every client query from dnsdist to unbound
+as plain DNS, names included, and nothing here needs it: the packets measured
+leave on the interface that reaches the upstream. `--iface` binds the socket
+to that interface so loopback frames are not even delivered; without it, they
+are delivered and discarded unread.
 """
 
 import argparse
@@ -136,10 +142,12 @@ def classify(lengths, block=128, name_gap=48):
     return "warn", "ambiguous packet sizes: %s" % shown
 
 
-def _capture(dests):
+def _capture(dests, iface=None):
     """Read frames until SIGTERM. The caller kills us once its queries are done."""
     try:
         sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(ETH_P_ALL))
+        if iface:
+            sock.bind((iface, 0))
     except OSError as exc:
         print("cannot open a packet socket: %s" % exc, file=sys.stderr)
         return 2
@@ -156,11 +164,13 @@ def _capture(dests):
     try:
         while True:
             try:
-                frame = sock.recv(65535)
+                frame, addr = sock.recvfrom(65535)
             except socket.timeout:
                 continue
             except InterruptedError:
                 break
+            if addr[0] == "lo":
+                continue
             n = tcp_appdata_len(frame, dests)
             if n is not None:
                 print(n, flush=True)
@@ -226,6 +236,7 @@ def main(argv):
 
     cap = sub.add_parser("capture")
     cap.add_argument("--dest-ip", action="append", required=True)
+    cap.add_argument("--iface", help="bind to this interface; loopback is refused")
 
     clf = sub.add_parser("classify")
     clf.add_argument("--name-gap", type=int, default=48)
@@ -249,7 +260,10 @@ def main(argv):
     dests = set()
     for text in args.dest_ip:
         dests.add(ipaddress.ip_address(text))
-    return _capture(dests)
+    if args.iface == "lo":
+        print("refusing to capture on loopback: it carries client query names", file=sys.stderr)
+        return 2
+    return _capture(dests, args.iface)
 
 
 if __name__ == "__main__":

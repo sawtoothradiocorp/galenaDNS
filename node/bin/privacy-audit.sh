@@ -400,6 +400,15 @@ else
       [[ -n $addr ]] || continue
       ip_args+=(--dest-ip "${addr%%@*}")
     done < <(grep -E '^[[:space:]]*forward-addr:' "$ucfg" | sed -E 's/^[[:space:]]*forward-addr:[[:space:]]*//')
+    # Bind the capture to the one interface that reaches the upstreams, so the
+    # packet socket never receives loopback, where dnsdist hands unbound every
+    # client query in plain DNS. pad-packets.py skips loopback frames anyway;
+    # this keeps them from being delivered at all.
+    ifaces=$(for a in "${ip_args[@]}"; do [[ $a == --dest-ip ]] || ip route get "$a" 2>/dev/null; done \
+      | grep -oE ' dev [^ ]+' | awk '{print $2}' | sort -u)
+    if [[ -n $ifaces && $ifaces != *$'\n'* && $ifaces != lo ]]; then
+      ip_args+=(--iface "$ifaces")
+    fi
     if ((${#ip_args[@]} == 0)); then
       warn "upstream queries hide name length" "no forward-addr to watch"
     else
