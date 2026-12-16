@@ -374,30 +374,63 @@ Not code. All of it blocks "lightly advertised", none of it blocks personal use.
 
   The padding belongs in dnsdist, on the way back to the client. `padResponses`
   does it for DoT, DoH, DoQ and DoH3, rounding to a multiple of 468 bytes
-  (RFC 8467's block-length strategy, on the RFC 7830 option). It pads an answer
-  only when the query itself carried a padding option. A query that did not ask
-  is returned at its real size — that is what the 2.2 code does, not padding
-  every answer. The clients it helps are the ones already hiding their query
-  length. It is a 2.2 feature. As of 2026-09-28 the newest stable package is
-  2.1.2, which is what the nodes run (`trixie-dnsdist-21`); 2.2.0 exists only as
-  an alpha. Rewriting the EDNS OPT record in Lua on 2.1 would be the same
-  feature, maintained here, on the path every answer takes.
+  (RFC 8467's block-length strategy, on the RFC 7830 option). It pads every
+  answer that carries an EDNS OPT record, whether or not the query asked to be
+  padded. Read in dnsdist master on 2026-12-15: `padResponses` gates the call in
+  `dnsdist-packet-processing.cc`, and `addEDNSPadding` in `dnsdist-edns.cc`
+  checks only that the answer has an OPT record and no padding option yet. An
+  answer to a query with no EDNS at all goes back at its real size, having no
+  OPT record to carry the option, and so does one where dnsdist itself added the
+  EDNS record. That is unreleased code; read it again when 2.2.0 is tagged.
+
+  It is a 2.2 feature, and there is still no 2.2 to install. Re-checked
+  2026-12-15: upstream has tagged nothing past `dnsdist-2.2.0-alpha0` — no beta,
+  no release candidate — and repo.powerdns.com publishes no `dnsdist-22` suite.
+  It does now publish `trixie-dnsdist-master`, nightly builds versioned
+  `2.2.0~alpha0+master…`; those are not a release and do not count. The newest
+  stable package is 2.1.4, which is what the nodes run (`trixie-dnsdist-21`); it
+  was 2.1.2 when this was first written. Rewriting the EDNS OPT record in Lua on
+  2.1 would be the same feature, maintained here, on the path every answer takes.
 
   **Done:** repo.powerdns.com is publishing a stable 2.2 — a release, not an
   alpha or a release candidate. Point `node/bootstrap.sh` at `dnsdist-22`, set
   `padResponses = true` on all four listener families in
-  `node/dnsdist/dnsdist.conf.tmpl`, and confirm with `kdig +padding` that an
-  ordinary answer and a blocked name both come back at a multiple of 468 bytes,
-  on a cache hit as well as a miss. The same two queries without `+padding` must
-  come back unpadded. The audit currently fails a client answer that carries a
-  padding option (`DoT answer omits padding` in `node/bin/privacy-audit.sh`);
-  change that so `kdig +padding` is a multiple of 468 and `kdig +nopadding`
-  still is not. Then rewrite the size paragraph in docs/PRIVACY.md and the
+  `node/dnsdist/dnsdist.conf.tmpl`, and confirm with `kdig` that an ordinary
+  answer and a blocked name both come back at a multiple of 468 bytes, on a
+  cache hit as well as a miss, both when the query is padded (`+padding`, kdig's
+  default over TLS) and when it is not (`+nopadding`, which still sends EDNS).
+  Only `+noedns` should come back at its real size. The audit currently fails a
+  client answer that carries a padding option (`DoT answer omits padding` in
+  `node/bin/privacy-audit.sh`); change that so both of its answers must be a
+  multiple of 468. Then rewrite the size paragraph in docs/PRIVACY.md and the
   "Who sees what" paragraph on the klix-hq page
   (`klix-hq/public/galena-dns.html`, served at
   <https://sawtoothradiocorp.com/galena-dns>), which currently describe answers
   as unrounded.
 
+- **CAA could pin the ACME account, and deliberately does not.** The record in
+  `terraform/dns.tf` names the CA and the validation method. RFC 8657's third
+  parameter, `accounturi`, would pin issuance to one ACME account key as well,
+  which is the strongest form of the record: a domain hijack would then also need
+  an account key off a node. It is left out because the value is per node and per
+  environment. Every node registers its own account during `bootstrap.sh`,
+  staging and production accounts differ, and
+  `terraform apply -replace='hcloud_server.node["hel1-a"]'` followed by
+  `make deploy` produces a node holding an account the record has never heard of.
+  Pinning would make a rebuild fail to get a certificate until someone remembered
+  to apply this file first — in the one situation where the certificate step
+  stopping is least welcome. Doing it properly means one `issue` entry per node
+  account, read from `certbot show_account` on each node (`--test-cert` for the
+  staging one), and a standing rule that the record is updated before a node is
+  replaced rather than after. Worth it once node replacement is routine enough to
+  be scripted, and not before.
+- **Nothing watches Certificate Transparency.** The CAA record stops a compliant
+  CA from mis-issuing for the resolver hostname; it does nothing about one that
+  ignores CAA, and browsers never read it. The detection half is a CT monitor on
+  the name — crt.sh publishes an RSS feed per identity, and Let's Encrypt and
+  Google both run free alerting — so a certificate issued for
+  `base.dns.swthrc.com` by anything other than this repo's certbot produces mail
+  rather than silence. Cheap, external to the nodes, and currently absent.
 - **Rate limiting — tested for real, 2026-09-27.** The old test could never have
   found a limit: 200 sequential kdig calls, each a new TLS handshake, run well under
   10 q/s from far away. It now pipelines queries over one DoT connection. Against

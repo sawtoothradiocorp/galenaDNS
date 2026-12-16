@@ -28,6 +28,12 @@ variable "manage_dns_records" {
   default     = true
 }
 
+variable "manage_caa_record" {
+  description = "Create the CAA record for var.domain, restricting certificate issuance to Let's Encrypt via DNS-01 and forbidding wildcards. Independent of manage_dns_records — the policy is worth publishing even where the A/AAAA records are maintained by hand — but it needs the same kind of Route 53 access, and the node's TXT-only ACME key does not have it. Set false to leave issuance to whatever the parent zone allows, which with no CAA record anywhere above the name is every public CA."
+  type        = bool
+  default     = true
+}
+
 variable "route53_zone_name" {
   description = "Hosted zone holding var.domain, e.g. swthrc.com. Leave empty to derive it as the last two labels of var.domain; set it explicitly for multi-part public suffixes such as example.co.uk."
   type        = string
@@ -705,6 +711,10 @@ variable "stats_collector_ssh_keys" {
     rather than user_data, which only runs on first boot and is ignored after
     creation; server ssh_keys cannot be used because changing that forces
     Hetzner to replace the server.
+
+    The collector's ssh client must support a post-quantum key exchange
+    (OpenSSH 8.5 or newer): bootstrap.sh makes sshd on the nodes accept nothing
+    else, and an older client is refused with "no matching key exchange method".
   EOT
   type        = list(string)
   default     = []
@@ -724,6 +734,60 @@ variable "stats_collector_ssh_keys" {
       for k in var.stats_collector_ssh_keys : !can(regex("PRIVATE KEY", k))
     ])
     error_message = "That looks like a PRIVATE key. Only public keys belong here."
+  }
+}
+
+variable "admin_ssh_keys" {
+  description = <<-EOT
+    Public keys of additional admin hosts, each given an UNRESTRICTED root login
+    on every node. This is for a second machine that runs this repository's
+    make targets; it is not for collectors or monitors, which belong in
+    stats_collector_ssh_keys or on the monitor host.
+
+    A key here can do anything root can, including turning on query logging,
+    so the host holding the private half is as trusted as the nodes themselves.
+
+    The key Hetzner injected at creation (ssh_public_key_path) is separate and
+    never touched: server ssh_keys cannot change without replacing the server,
+    which is why further admins travel in node.env instead. Takes effect on
+    `make deploy`, not `make apply`, and removing a key and redeploying removes
+    it from the node.
+
+    Reaching port 22 at all still requires coming from admin_cidr. A host
+    elsewhere gets there through that address, e.g. `ProxyJump` to it.
+
+    That host's ssh client must support a post-quantum key exchange (OpenSSH
+    8.5 or newer): bootstrap.sh makes sshd on the nodes accept nothing else.
+  EOT
+  type        = list(string)
+  default     = []
+
+  validation {
+    # The leading key type also keeps authorized_keys options out: a line here
+    # cannot smuggle in from= or command= and turn into something else.
+    condition = alltrue([
+      for k in var.admin_ssh_keys :
+      can(regex("^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp[0-9]+) AAAA", trimspace(k)))
+    ])
+    error_message = "Each entry must be an OpenSSH public key, e.g. \"ssh-ed25519 AAAA... comment\"."
+  }
+
+  validation {
+    condition = alltrue([
+      for k in var.admin_ssh_keys : !can(regex("PRIVATE KEY", k))
+    ])
+    error_message = "That looks like a PRIVATE key. Only public keys belong here."
+  }
+
+  validation {
+    # sshd uses the first matching line for a key, so a key in both lists
+    # would get whichever block bootstrap.sh happened to write first. A
+    # collector key must never be able to become a root shell.
+    condition = length(setintersection(
+      toset([for k in var.admin_ssh_keys : split(" ", trimspace(k))[1]]),
+      toset([for k in var.stats_collector_ssh_keys : split(" ", trimspace(k))[1]]),
+    )) == 0
+    error_message = "A key is in both admin_ssh_keys and stats_collector_ssh_keys. Give each role its own key."
   }
 }
 

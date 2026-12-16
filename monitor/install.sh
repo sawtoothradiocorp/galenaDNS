@@ -19,11 +19,25 @@ DNSLOOKUP_SHA256=bedcf2a10777cd51d1b07a470e8573c4468497ef765d894bef445e0af61d2f0
 
 say() { printf '==> %s\n' "$*"; }
 
-say "packages: dig (bind9-dnsutils), kdig for DoQ (knot-dnsutils), boto3"
+# No knot-dnsutils: the prober used kdig for DoQ until 2026-12-03, when its DoQ
+# client proved unable to ride out packet loss (see query() in galena-probe).
+# Nothing here removes it from a host that already has it; it is simply unused.
+say "packages: dig (bind9-dnsutils), boto3, openssl"
 apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bind9-dnsutils knot-dnsutils python3-boto3 >/dev/null
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bind9-dnsutils python3-boto3 openssl >/dev/null
 
-say "dnslookup ${DNSLOOKUP_VERSION} for DoH3 (not packaged by Debian)"
+# The pqkex check needs an openssl that knows X25519MLKEM768 (3.5+, as in Debian 13)
+# and, for DoQ/DoH3, has a QUIC client. Older ones still install;
+# the check then reports WARN on every node rather than passing untested.
+# Not a hard failure: the rest of the prober is unaffected.
+if openssl list -kem-algorithms 2>/dev/null | grep -q X25519MLKEM768; then
+  say "openssl $(openssl version | awk '{print $2}') has X25519MLKEM768: pqkex will run"
+else
+  say "WARNING: openssl $(openssl version 2>/dev/null | awk '{print $2}') lacks X25519MLKEM768;"
+  say "         pqkex will WARN until this host has OpenSSL 3.5 or newer"
+fi
+
+say "dnslookup ${DNSLOOKUP_VERSION} for DoQ and DoH3 (not packaged by Debian)"
 if [[ "$(/usr/local/bin/dnslookup --version 2>/dev/null)" != *"${DNSLOOKUP_VERSION#v}"* ]]; then
   arch=$(dpkg --print-architecture)
   [[ $arch == amd64 ]] || { echo "pinned digest is for amd64; this host is ${arch}" >&2; exit 1; }

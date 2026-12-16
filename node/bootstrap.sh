@@ -609,27 +609,104 @@ systemctl is-active --quiet dnsdist || die "dnsdist did not start — journalctl
 ok "dnsdist running"
 
 # --------------------------------------------------------------------------
-# Stats collector keys
+# SSH: post-quantum key exchange only
 # --------------------------------------------------------------------------
-step "Stats collector keys"
+# What crosses SSH to a node is the most valuable thing to record today and
+# decrypt once a large quantum computer exists: `make deploy` sends the ACME IAM
+# key over it, and admin sessions see everything else. The DNS listeners have
+# their own post-quantum check under "Verifying" below.
+#
+# Hybrids only, so nothing here is weaker than X25519 alone: ML-KEM-768 (FIPS 203)
+# first, then Streamlined NTRU Prime, which OpenSSH has had since 8.5 and which is
+# what an 8.9 admin host (Ubuntu 22.04) can offer. The Makefile prefers these on
+# the client side and refuses to deploy from a client that has neither, so the
+# machine running this cannot lock itself out. A second admin host
+# (admin_ssh_keys) or a stats collector on an older OpenSSH can, and that guard
+# does not reach them: README "A second admin host" and "Exporting counters".
+#
+# Only names this sshd knows are written, because an unknown name makes sshd
+# reject the whole file. Debian 13's OpenSSH 10.0 knows all three.
+step "Requiring post-quantum SSH key exchange"
+PQ_KEX_CONF=/etc/ssh/sshd_config.d/00-galena-pq-kex.conf
+supported_kex=$(ssh -Q kex 2>/dev/null || true)
+pq_kex=""
+for a in mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com; do
+  grep -qxF "$a" <<< "$supported_kex" && pq_kex="${pq_kex:+${pq_kex},}${a}"
+done
+if [[ -z $pq_kex ]]; then
+  # Requiring an algorithm sshd does not have would lock everyone out. Leave
+  # the defaults rather than do that, and say so.
+  rm -f "$PQ_KEX_CONF"
+  warn "this OpenSSH supports no post-quantum key exchange; leaving sshd defaults"
+else
+  cat > "$PQ_KEX_CONF" <<EOF
+# Managed by galena-dns bootstrap.sh. Hybrid post-quantum key exchange only:
+# a session recorded today cannot be decrypted later by a quantum computer.
+KexAlgorithms ${pq_kex}
+EOF
+  chmod 0644 "$PQ_KEX_CONF"
+  # sshd -t before any reload: a config sshd rejects would leave the running
+  # daemon up but fail the next restart, which is a lockout on a delay.
+  if ! sshd_err=$(sshd -t 2>&1); then
+    rm -f "$PQ_KEX_CONF"
+    die "sshd rejected the key-exchange drop-in, so it was removed: ${sshd_err}"
+  fi
+  # sshd keeps the FIRST value it reads for a keyword, and sshd_config.d files
+  # are read in name order. Something sorting earlier could silently win, so
+  # assert the effective value rather than trust the file.
+  effective=$(sshd -T 2>/dev/null | awk '$1 == "kexalgorithms" { print $2 }')
+  [[ $effective == "$pq_kex" ]] \
+    || die "sshd's effective KexAlgorithms is '${effective}', not '${pq_kex}' — another file in /etc/ssh/sshd_config.d overrides it"
+  # reload, not restart: this session stays up either way, but reload never
+  # drops the listener.
+  systemctl reload ssh || die "could not reload sshd"
+  ok "sshd KexAlgorithms ${pq_kex}"
+fi
+
+# --------------------------------------------------------------------------
+# Root's authorized_keys: admin hosts and stats collectors
+# --------------------------------------------------------------------------
+step "SSH keys"
 
 install -m 0755 "${REPO}/bin/dump-stats.sh" /usr/local/sbin/galena-dump-stats
 install -d -m 0700 /root/.ssh
 touch /root/.ssh/authorized_keys
 chmod 600 /root/.ssh/authorized_keys
 
+AK_BEGIN="# BEGIN galena admin keys (managed by bootstrap.sh)"
+AK_END="# END galena admin keys"
 SC_BEGIN="# BEGIN galena stats collector (managed by bootstrap.sh)"
 SC_END="# END galena stats collector"
 
-# Only the marked block is rewritten, so the admin key Hetzner injected when the
-# server was created is never touched. Losing that would mean losing the only
-# way back in, and server ssh_keys cannot be changed without a replacement.
-sc_tmp=$(mktemp)
-awk -v b="$SC_BEGIN" -v e="$SC_END" '
-  $0 == b { skip = 1; next }
-  $0 == e { skip = 0; next }
-  !skip   { print }
-' /root/.ssh/authorized_keys > "$sc_tmp"
+# Only the marked blocks are rewritten, so the admin key Hetzner injected when
+# the server was created is never touched. Losing that would mean losing the
+# only way back in, and server ssh_keys cannot be changed without a replacement.
+# That is also why a deploy cannot lock out the operator running it: removing
+# every key from admin_ssh_keys still leaves the injected one.
+ak_tmp=$(mktemp)
+awk -v ab="$AK_BEGIN" -v ae="$AK_END" -v sb="$SC_BEGIN" -v se="$SC_END" '
+  $0 == ab || $0 == sb { skip = 1; next }
+  $0 == ae || $0 == se { skip = 0; next }
+  !skip                { print }
+' /root/.ssh/authorized_keys > "$ak_tmp"
+
+# Admin keys: an unrestricted root login, the same as the injected key. Written
+# as bare keys with no options, and the check below holds that to be true.
+if [[ -n ${GALENA_ADMIN_SSH_KEYS_B64:-} ]] \
+  && ak_keys=$(printf '%s' "$GALENA_ADMIN_SSH_KEYS_B64" | base64 -d 2>/dev/null) \
+  && [[ -n ${ak_keys//[[:space:]]/} ]]; then
+  {
+    printf '%s\n' "$AK_BEGIN"
+    while IFS= read -r ak_key; do
+      [[ -n ${ak_key//[[:space:]]/} ]] || continue
+      printf '%s\n' "$ak_key"
+    done <<< "$ak_keys"
+    printf '%s\n' "$AK_END"
+  } >> "$ak_tmp"
+  ok "$(awk -v b="$AK_BEGIN" -v e="$AK_END" '$0==b{i=1;next} $0==e{i=0;next} i' "$ak_tmp" | wc -l | tr -d ' ') admin key(s), unrestricted root"
+else
+  ok "no additional admin keys configured (managed block removed if it existed)"
+fi
 
 if [[ -n ${GALENA_STATS_SSH_KEYS_B64:-} ]] \
   && sc_keys=$(printf '%s' "$GALENA_STATS_SSH_KEYS_B64" | base64 -d 2>/dev/null) \
@@ -643,29 +720,57 @@ if [[ -n ${GALENA_STATS_SSH_KEYS_B64:-} ]] \
       printf 'command="/usr/local/sbin/galena-dump-stats",restrict %s\n' "$sc_key"
     done <<< "$sc_keys"
     printf '%s\n' "$SC_END"
-  } >> "$sc_tmp"
-  ok "$(grep -c '^command="/usr/local/sbin/galena-dump-stats"' "$sc_tmp") collector key(s), pinned to galena-dump-stats"
+  } >> "$ak_tmp"
+  ok "$(grep -c '^command="/usr/local/sbin/galena-dump-stats"' "$ak_tmp") collector key(s), pinned to galena-dump-stats"
 else
   ok "no collector keys configured (managed block removed if it existed)"
 fi
 
-install -m 0600 "$sc_tmp" /root/.ssh/authorized_keys
-rm -f "$sc_tmp"
-
-# Prove the pinning rather than trust the file we just wrote: a key in the
-# managed block without a forced command would be a root shell on a resolver
-# handed to an analytics host.
-if grep -qF "$SC_BEGIN" /root/.ssh/authorized_keys; then
+# Prove the result rather than trust the loops above, and do it BEFORE the file
+# goes live: checking after install would leave a bad file in place when die()
+# stops the run. A key in the collector block without its forced command would
+# be a root shell on a resolver handed to an analytics host. Terraform already
+# refuses a key that is in both lists, but sshd honours the FIRST line matching
+# a key, so check again here: the same key in the admin block, which comes
+# first, would quietly unpin it.
+if grep -qF "$SC_BEGIN" "$ak_tmp"; then
   if awk -v b="$SC_BEGIN" -v e="$SC_END" '
        $0 == b { inb = 1; next }
        $0 == e { inb = 0; next }
        inb && $0 !~ /^command="\/usr\/local\/sbin\/galena-dump-stats",restrict / { bad = 1 }
        END { exit !bad }
-     ' /root/.ssh/authorized_keys; then
+     ' "$ak_tmp"; then
     die "a key in the managed collector block is not pinned to galena-dump-stats"
   fi
   ok "every collector key is command-pinned and restricted"
 fi
+
+if grep -qF "$AK_BEGIN" "$ak_tmp"; then
+  # An admin line must start with the key type; anything else means options
+  # (from=, command=, ...) got in, and the block no longer says what it does.
+  if awk -v b="$AK_BEGIN" -v e="$AK_END" '
+       $0 == b { inb = 1; next }
+       $0 == e { inb = 0; next }
+       inb && $0 !~ /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp[0-9]+) AAAA/ { bad = 1 }
+       END { exit !bad }
+     ' "$ak_tmp"; then
+    die "a line in the managed admin block is not a bare public key"
+  fi
+  # Field 2 is the key itself whatever the comment says. A collector line has
+  # options in front, so its key is field 3.
+  dup=$(awk -v ab="$AK_BEGIN" -v ae="$AK_END" -v sb="$SC_BEGIN" -v se="$SC_END" '
+          $0 == ab { a = 1; next } $0 == ae { a = 0; next }
+          $0 == sb { s = 1; next } $0 == se { s = 0; next }
+          a { admin[$2] = 1 }
+          s { coll[$3] = 1 }
+          END { for (k in coll) if (k in admin) print k }
+        ' "$ak_tmp")
+  [[ -z $dup ]] || die "a collector key is also in the admin block, which would give it a root shell"
+  ok "every admin key is a bare key, and none is also a collector key"
+fi
+
+install -m 0600 "$ak_tmp" /root/.ssh/authorized_keys
+rm -f "$ak_tmp"
 
 # --------------------------------------------------------------------------
 # Verification
@@ -688,6 +793,51 @@ if ss -lntu 2>/dev/null | awk '{print $5}' | grep -E ':53$' | grep -qvE '^(127\.
   die "something is listening on port 53 on a non-loopback address"
 fi
 ok "port 53 is loopback-only"
+
+# Post-quantum key exchange on the listeners. Recorded DNS-over-TLS traffic is a
+# record of query names, and only the key exchange keeps it from being decrypted
+# later by a quantum computer. Nothing in dnsdist.conf asks for this: DoT and DoH
+# get X25519MLKEM768 from OpenSSL 3.5's defaults, which a different TLS library
+# or a future ciphers/groups setting could silently undo. So prove it here, with a
+# handshake that offers ONLY the hybrid group — it completes only if the listener
+# agrees to ML-KEM. No query is sent.
+#
+# DoQ and DoH3 do not: dnsdist's QUIC stack is quiche, statically linked with its
+# own TLS library, which does not negotiate ML-KEM and which dnsdist gives no way
+# to configure. Measured from outside on 2026-12-07 with OpenSSL 4.0: hybrid-only
+# fails on both, X25519 succeeds. Reported, not failed, since nothing here can
+# change it; when an upgrade fixes it, this line says so.
+printf '    %s+%s OpenSSL %s; dnsdist links %s\n' "$G" "$N" \
+  "$(openssl version 2>/dev/null | awk '{print $2}')" \
+  "$(ldd "$(command -v dnsdist)" 2>/dev/null | awk '/libssl/ { print $1; exit }')"
+pq_handshake() { # port [quic-alpn]
+  local q=()
+  [[ -n ${2:-} ]] && q=(-quic -alpn "$2")
+  timeout 10 openssl s_client "${q[@]}" -connect "127.0.0.1:$1" \
+    -servername "$GALENA_DOMAIN" -groups X25519MLKEM768 </dev/null >/dev/null 2>&1
+}
+if ! openssl list -kem-algorithms 2>/dev/null | grep -q X25519MLKEM768; then
+  warn "this OpenSSL has no X25519MLKEM768; cannot check post-quantum key exchange"
+else
+  for spec in "853::DoT" "443::DoH"; do
+    IFS=: read -r port alpn label <<< "$spec"
+    if pq_handshake "$port"; then
+      ok "${label} negotiates X25519MLKEM768 (post-quantum hybrid)"
+    else
+      warn "${label} does NOT negotiate X25519MLKEM768 — recorded sessions are"
+      warn "decryptable by a future quantum computer. Check dnsdist's TLS provider"
+      warn "and that it links Debian's OpenSSL (above)."
+    fi
+  done
+  for spec in "853:doq:DoQ" "443:h3:DoH3"; do
+    IFS=: read -r port alpn label <<< "$spec"
+    if pq_handshake "$port" "$alpn"; then
+      ok "${label} negotiates X25519MLKEM768 — the QUIC stack gained it; add it to PQ_REQUIRED in monitor/galena-probe"
+    else
+      printf '    %s-%s %s\n' "$Y" "$N" "${label}: classical X25519 only (dnsdist's QUIC stack; known, see README)"
+    fi
+  done
+fi
 
 mem_avail_kb=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
 unbound_rss_kb=$(ps -o rss= -C unbound 2>/dev/null | awk '{s+=$1} END{print s+0}')
